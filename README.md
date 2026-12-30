@@ -43,7 +43,7 @@ docker run --rm -p 127.0.0.1:8080:8080 "$IMAGE"
 
 ## GitHub Actions
 
-При pull request в main параллельно выполняются Semgrep (Java), Trivy (разрешённые прямые и транзитивные runtime-зависимости Maven), Gitleaks (история Git) и восемь тестов JUnit. При находках Semgrep или Gitleaks, уязвимостях HIGH/CRITICAL или сбое тестов образ не публикуется. Журналы проверок доступны в Actions. Отчёты и JAR сохраняются в артефактах junit, e2e и status-service-jar.
+При pull request в main параллельно выполняются Semgrep (Java), Trivy (прямые и транзитивные зависимости из CycloneDX SBOM), Gitleaks (история Git) и восемь тестов JUnit. При находках Semgrep или Gitleaks, уязвимостях HIGH/CRITICAL или сбое тестов образ не публикуется. Скрипт ci/verify_sca.py сравнивает состав SBOM со списком проверенных пакетов Trivy и блокирует пустой или неполный результат. В артефакте sca сохраняются оба JSON-файла. Журналы проверок доступны в Actions. Отчёты и JAR сохраняются в артефактах junit, e2e и status-service-jar.
 
 После проверок Docker собирает JAR в Maven/JDK и копирует его в образ JRE. Два E2E-сценария проверяют контракт API и распознавание несовпадающей версии. При push в main или ручном запуске на main тот же образ получает тег 1.1.0-<12 знаков SHA>. В GHCR его отправляет job image с временным GITHUB_TOKEN. Job deploy получает неизменяемый digest.
 
