@@ -118,16 +118,23 @@ jobs:
       - name: Install Ansible
         run: |
           python3 -m venv "$RUNNER_TEMP/ansible"
-          "$RUNNER_TEMP/ansible/bin/pip" install 'ansible-core>=2.18,<2.20'
+          "$RUNNER_TEMP/ansible/bin/pip" install 'ansible>=11,<12'
           echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
-      - run: ansible-galaxy collection install 'community.docker:>=4.4.0,<5.0.0'
+      - name: Validate playbook and required collection
+        run: |
+          ansible-doc community.docker.docker_container > /dev/null
+          ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --syntax-check
       - name: Deploy and repeat to verify idempotence
         shell: bash
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
-          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${SSH_KEY:?}" "${HOST_KEYS:?}" "${DEPLOY_IMAGE:?}"
+          if [[ -z "$DEPLOY_HOST" || -z "$DEPLOY_USER" || -z "$SSH_KEY" || -z "$HOST_KEYS" ]]; then
+            echo "::error::Missing SSH configuration in production. Check DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS."
+            exit 1
+          fi
+          : "${DEPLOY_IMAGE:?Missing published image digest}"
           umask 077
           mkdir -p ~/.ssh
           printf '%s\n' "$HOST_KEYS" > ~/.ssh/known_hosts
