@@ -1,89 +1,141 @@
-name: Java CI/CD Pipeline
-
+name: Key Project
 on:
-  push:
-    branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+permissions:
+  contents: read
 
 jobs:
-  # сборка, кэширование зависимостей, тесты, артефакт
-  build-and-test:
-    name: Build, Test and Archive JAR
+  security:
     runs-on: ubuntu-latest
-
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [sast, sca, secrets]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Semgrep Java rules
+        if: matrix.check == 'sast'
+        run: docker run --rm -v "$PWD:/src:ro" semgrep/semgrep semgrep scan --config p/java --error /src/src/main/java
+      - name: Resolve production dependencies for SCA
+        if: matrix.check == 'sca'
+        run: mvn -B dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/sca
+      - name: Scan resolved JAR files
+        if: matrix.check == 'sca'
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: fs
+          scan-ref: target/sca
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Scan commit history with redaction
+        if: matrix.check == 'secrets'
+        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.24.2 git --redact /repo
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
           java-version: '17'
-          distribution: 'temurin'
-
-      - name: Cache Maven dependencies
-        uses: actions/cache@v4
+          cache: maven
+      - run: mvn -B clean verify
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-
-
-      - name: Build and run tests with Maven
-        run: mvn -B clean test package
-
-      - name: Upload JAR artifact
-        uses: actions/upload-artifact@v4
+          name: junit
+          path: target/surefire-reports/
+      - uses: actions/upload-artifact@v4
         with:
           name: status-service-jar
           path: target/status-service-1.0.0.jar
-          retention-days: 7
 
-  # сборка Docker-образа, тегирование и публикация в GHCR
-  docker-build-and-push:
-    name: Build and Push Docker Image to GHCR
+  image:
+    needs: [security, unit]
     runs-on: ubuntu-latest
-    needs: build-and-test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest_ref: ${{ steps.publish.outputs.digest_ref }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - name: Build candidate
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:1.0.0-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+          docker build -t candidate .
+      - name: Exercise the container API
+        shell: bash
+        run: |
+          docker run -d --name candidate -p 127.0.0.1:18080:8080 candidate
+          trap 'docker rm -f candidate' EXIT
+          export BASE_URL=http://127.0.0.1:18080
+          curl -fsS --retry 15 --retry-connrefused "$BASE_URL/health"
+          python3 tests/status_api.py 2>&1 | tee e2e.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          registry: ${{ env.REGISTRY }}
+          name: e2e
+          path: e2e.txt
+      - uses: docker/login-action@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image
+        id: publish
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          docker tag candidate "$IMAGE"
+          docker push "$IMAGE"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          echo "digest_ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Published: $IMAGE ($ref)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Extract Docker metadata (tags and labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=1.0.${{ github.run_number }}
-            type=sha,prefix=sha-
-            type=raw,value=latest
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+  deploy:
+    needs: image
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: production-deploy
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_IMAGE: ${{ needs.image.outputs.digest_ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install 'ansible-core>=2.18,<2.20'
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+      - run: ansible-galaxy collection install 'community.docker:>=4.4.0,<5.0.0'
+      - name: Deploy and repeat to verify idempotence
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${SSH_KEY:?}" "${HOST_KEYS:?}" "${DEPLOY_IMAGE:?}"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOST_KEYS" > ~/.ssh/known_hosts
+          key="$RUNNER_TEMP/deploy.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$key"
+          play=(ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --private-key "$key")
+          "${play[@]}"
+          ANSIBLE_NOCOLOR=1 "${play[@]}" | tee "$RUNNER_TEMP/repeat.log"
+          grep -Eq '^target +:.*changed=0 +unreachable=0 +failed=0' "$RUNNER_TEMP/repeat.log"
+          echo 'Remote /health passed twice. Second deployment: changed=0.' >> "$GITHUB_STEP_SUMMARY"

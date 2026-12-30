@@ -1,0 +1,26 @@
+- name: Deploy status API
+  hosts: target
+  gather_facts: false
+  tasks:
+    - name: Run the published image by immutable digest
+      community.docker.docker_container:
+        name: java-status-service
+        image: "{{ lookup('env', 'DEPLOY_IMAGE') }}"
+        state: started
+        pull: missing
+        restart_policy: unless-stopped
+        published_ports:
+          - "8080:8080"
+
+    - name: Verify the API on the deployment host
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        return_content: true
+      register: health
+      until: health.status == 200 and health.json.service | default('') == 'java-status-service' and health.json.status | default('') == 'UP'
+      retries: 12
+      delay: 2
+
+    - name: Record control response
+      ansible.builtin.debug:
+        msg: "HTTP {{ health.status }} | {{ health.json.service }} | {{ health.json.status }} | {{ health.json.version }}"
