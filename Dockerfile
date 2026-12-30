@@ -1,20 +1,12 @@
-FROM maven:3.9.9-eclipse-temurin-17 AS builder
-WORKDIR /app
-
-
+FROM maven:3.9.9-eclipse-temurin-17 AS build
+WORKDIR /build
 COPY pom.xml .
-RUN mvn -B dependency:go-offline
-
-
-COPY src ./src
-RUN mvn -B clean package -DskipTests
-
+COPY src/ src/
+RUN mvn -B -ntp -DskipTests package
 
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
-
-
-COPY --from=builder /app/target/status-service-1.0.0.jar app.jar
-
+COPY --from=build /build/target/status-service-1.1.0.jar app.jar
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]

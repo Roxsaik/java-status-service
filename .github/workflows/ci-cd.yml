@@ -1,10 +1,16 @@
-name: Key Project
+name: Java status CI/CD
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment host
+        type: choice
+        options: [guest, production]
+        default: guest
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ jobs:
       matrix:
         check: [sast, sca, secrets]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -26,7 +32,7 @@ jobs:
         run: docker run --rm -v "$PWD:/src:ro" semgrep/semgrep semgrep scan --config p/java --error /src/src/main/java
       - name: Resolve production dependencies for SCA
         if: matrix.check == 'sca'
-        run: mvn -B dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/sca
+        run: mvn -B -ntp dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/sca
       - name: Scan resolved JAR files
         if: matrix.check == 'sca'
         uses: aquasecurity/trivy-action@v0.36.0
@@ -41,24 +47,25 @@ jobs:
         run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.24.2 git --redact /repo
 
   unit:
+    name: Unit and HTTP integration
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
-      - run: mvn -B clean verify
-      - uses: actions/upload-artifact@v4
+      - run: mvn -B -ntp clean verify
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: junit
           path: target/surefire-reports/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: status-service-jar
-          path: target/status-service-1.0.0.jar
+          path: target/status-service-1.1.0.jar
 
   image:
     needs: [security, unit]
@@ -69,11 +76,13 @@ jobs:
     outputs:
       digest_ref: ${{ steps.publish.outputs.digest_ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build candidate
         run: |
-          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:1.0.0-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
-          docker build -t candidate .
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:1.1.0-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+          docker build -t candidate \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
       - name: Exercise the container API
         shell: bash
         run: |
@@ -81,12 +90,14 @@ jobs:
           trap 'docker rm -f candidate' EXIT
           export BASE_URL=http://127.0.0.1:18080
           curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 4 "$BASE_URL/health"
-          python3 tests/status_api.py 2>&1 | tee e2e.txt
-      - uses: actions/upload-artifact@v4
+          mkdir -p reports
+          python3 tests/status_api.py 2>&1 | tee reports/status.txt
+          python3 tests/e2e.py "$BASE_URL" 2>&1 | tee reports/release.txt
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: e2e
-          path: e2e.txt
+          path: reports/
       - uses: docker/login-action@v3
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
@@ -100,6 +111,7 @@ jobs:
           docker tag candidate "$IMAGE"
           docker push "$IMAGE"
           ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]]
           echo "digest_ref=$ref" >> "$GITHUB_OUTPUT"
           echo "Published: $IMAGE ($ref)" >> "$GITHUB_STEP_SUMMARY"
 
@@ -107,14 +119,13 @@ jobs:
     needs: image
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    environment: production
-    concurrency: production-deploy
+    timeout-minutes: 23
+    environment: ${{ inputs.target == 'production' && 'production' || 'guest' }}
+    concurrency: deploy-${{ inputs.target || 'guest' }}
     env:
-      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
       DEPLOY_IMAGE: ${{ needs.image.outputs.digest_ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Ansible
         run: |
           python3 -m venv "$RUNNER_TEMP/ansible"
@@ -124,25 +135,22 @@ jobs:
         run: |
           ansible-doc community.docker.docker_container > /dev/null
           ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --syntax-check
-      - name: Deploy and repeat to verify idempotence
-        shell: bash
+      - name: Boot Ubuntu VM with its own Docker engine
+        if: inputs.target != 'production'
+        run: bash ci/guest.sh
+      - name: Deploy twice to Ubuntu VM via SSH
+        if: inputs.target != 'production'
+        run: bash ci/deploy.sh
+      - name: Deploy twice to configured Linux server
+        if: inputs.target == 'production'
         env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: bash ci/deploy.sh
+      - name: Stop temporary VM
+        if: always() && inputs.target != 'production'
         run: |
-          if [[ -z "$DEPLOY_HOST" || -z "$DEPLOY_USER" || -z "$SSH_KEY" || -z "$HOST_KEYS" ]]; then
-            echo "::error::Missing SSH configuration in production. Check DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS."
-            exit 1
-          fi
-          : "${DEPLOY_IMAGE:?Missing published image digest}"
-          umask 077
-          mkdir -p ~/.ssh
-          printf '%s\n' "$HOST_KEYS" > ~/.ssh/known_hosts
-          key="$RUNNER_TEMP/deploy.key"
-          trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$SSH_KEY" > "$key"
-          play=(ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --private-key "$key")
-          "${play[@]}"
-          ANSIBLE_NOCOLOR=1 "${play[@]}" | tee "$RUNNER_TEMP/repeat.log"
-          grep -Eq '^target +:.*changed=0 +unreachable=0 +failed=0' "$RUNNER_TEMP/repeat.log"
-          echo 'Remote /health passed twice. Second deployment: changed=0.' >> "$GITHUB_STEP_SUMMARY"
+          pidfile="$RUNNER_TEMP/guest/vm.pid"
+          if test -s "$pidfile"; then kill "$(cat "$pidfile")"; fi

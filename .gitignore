@@ -1,0 +1,9 @@
+target/
+dependency-reduced-pom.xml
+reports/
+.env
+*.pem
+.idea/
+*.iml
+__pycache__/
+*.retry

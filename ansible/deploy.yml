@@ -1,26 +1,37 @@
 - name: Deploy status API
   hosts: target
   gather_facts: false
+  vars:
+    image_ref: "{{ lookup('env', 'DEPLOY_IMAGE') }}"
   tasks:
-    - name: Run the published image by immutable digest
+    - name: Require an immutable image reference
+      ansible.builtin.assert:
+        that:
+          - image_ref is match('^ghcr[.]io/.+@sha256:[a-f0-9]{64}$')
+
+    - name: Run the tested image on the target Docker engine
       community.docker.docker_container:
         name: java-status-service
-        image: "{{ lookup('env', 'DEPLOY_IMAGE') }}"
+        image: "{{ image_ref }}"
         state: started
         pull: missing
         restart_policy: unless-stopped
         published_ports:
-          - "8080:8080"
+          - "127.0.0.1:8080:8080"
 
-    - name: Verify the API on the deployment host
+    - name: Check version and status from inside the target
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: http://127.0.0.1:8080/health?expected=1.1.0
         return_content: true
       register: health
-      until: health.status == 200 and health.json.service | default('') == 'java-status-service' and health.json.status | default('') == 'UP'
-      retries: 12
+      until: >-
+        health.status | default(0) == 200 and
+        health.json.service | default('') == 'java-status-service' and
+        health.json.status | default('') == 'UP' and
+        health.json.version | default('') == '1.1.0'
+      retries: 20
       delay: 2
 
     - name: Record control response
       ansible.builtin.debug:
-        msg: "HTTP {{ health.status }} | {{ health.json.service }} | {{ health.json.status }} | {{ health.json.version }}"
+        msg: "HTTP {{ health.status }} {{ health.json }}"

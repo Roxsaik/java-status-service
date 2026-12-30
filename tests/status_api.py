@@ -15,7 +15,7 @@ class StatusApi(unittest.TestCase):
                     payload = json.load(response)
                 self.assertEqual(payload["service"], "java-status-service")
                 self.assertEqual(payload["status"], "UP")
-                self.assertEqual(payload["version"], "1.0.0")
+                self.assertEqual(payload["version"], "1.1.0")
                 timestamp = datetime.fromisoformat(payload["timestamp"].replace("Z", "+00:00"))
                 self.assertLess(abs((datetime.now(timezone.utc) - timestamp).total_seconds()), 60)
 
