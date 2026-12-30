@@ -80,7 +80,7 @@ jobs:
           docker run -d --name candidate -p 127.0.0.1:18080:8080 candidate
           trap 'docker rm -f candidate' EXIT
           export BASE_URL=http://127.0.0.1:18080
-          curl -fsS --retry 15 --retry-connrefused "$BASE_URL/health"
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 4 "$BASE_URL/health"
           python3 tests/status_api.py 2>&1 | tee e2e.txt
       - uses: actions/upload-artifact@v4
         if: always()
