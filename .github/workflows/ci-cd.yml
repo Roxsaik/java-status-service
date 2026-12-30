@@ -110,15 +110,17 @@ jobs:
         run: |
           docker tag candidate "$IMAGE"
           docker push "$IMAGE"
-          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
-          [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE" > "$RUNNER_TEMP/registry.txt"
+          digest=$(awk '$1 == "Digest:" {print $2; exit}' "$RUNNER_TEMP/registry.txt")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="${IMAGE%:*}@$digest"
           echo "digest_ref=$ref" >> "$GITHUB_OUTPUT"
           echo "Published: $IMAGE ($ref)" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: image
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 23
     environment: ${{ inputs.target == 'production' && 'production' || 'guest' }}
     concurrency: deploy-${{ inputs.target || 'guest' }}

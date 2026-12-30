@@ -7,7 +7,7 @@ mkdir -p guest
 cd guest
 sudo apt-get -qq update
 sudo apt-get -y -qq install --no-install-recommends \
-  qemu-system-x86 qemu-utils cloud-image-utils seabios
+  qemu-system-x86 qemu-utils cloud-image-utils seabios ipxe-qemu acl
 base=https://cloud-images.ubuntu.com/noble/current
 disk=noble-server-cloudimg-amd64.img
 curl -fsSL --retry 4 "$base/SHA256SUMS" -o sums
@@ -34,17 +34,18 @@ EOF
 printf 'instance-id: status-guest\nlocal-hostname: status-vm\n' > meta-data
 cloud-localds seed.img user-data meta-data
 cmd=(qemu-system-x86_64 -accel tcg -cpu max)
-if [[ -c /dev/kvm ]]; then
-  cmd=(qemu-system-x86_64 -accel kvm -cpu host)
-  if [[ ! -w /dev/kvm ]]; then
-    cmd=(sudo -u "$(id -un)" -g "$(stat -c %G /dev/kvm)" "${cmd[@]}")
-  fi
+if [[ -c /dev/kvm && ! -w /dev/kvm && "$GITHUB_ACTIONS" == true ]]; then
+  # Limit KVM access to this job user on the disposable hosted VM.
+  sudo setfacl -m "u:$(id -un):rw" /dev/kvm
 fi
-"${cmd[@]}" -m 2560 -smp 2 -display none -daemonize -pidfile vm.pid \
+if [[ -w /dev/kvm ]]; then
+  cmd=(qemu-system-x86_64 -accel kvm -cpu host)
+fi
+"${cmd[@]}" -m 2560 -smp 2 -display none -vga none -daemonize -pidfile vm.pid \
   -drive "file=$disk,if=virtio,format=qcow2" \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
   -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 \
-  -device virtio-net-pci,netdev=net0 -serial file:console.log
+  -device virtio-net-pci,netdev=net0,romfile= -serial file:console.log
 remote=(ssh -p 2222 -i login -o BatchMode=yes -o ConnectTimeout=4
         -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
         -o UserKnownHostsFile="$PWD/known_hosts" deploy@127.0.0.1)
